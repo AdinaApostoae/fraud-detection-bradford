@@ -1,8 +1,7 @@
 import sagemaker
-from sagemaker.xgboost.estimator import XGBoost
+from sagemaker.xgboost import XGBoost
 from sagemaker.inputs import TrainingInput
 import boto3
-# Removed: from sagemaker import get_execution_role  # Unused and causes version error
 
 def deploy_to_sagemaker(bucket_name, role_arn):
     """Submit training job và deploy endpoint."""
@@ -39,8 +38,8 @@ def deploy_to_sagemaker(bucket_name, role_arn):
     # Deploy Endpoint
     predictor = xgboost.deploy(initial_instance_count=1, instance_type='ml.m5.large')
     
-    # Test inference (sample row: 30 features from dataset)
-    test_row = [[0.0, -1.359807, -0.072781, 2.536347, 1.378155, -0.338321, 1.119593, 0.115648, -0.531419, 0.107326, -0.109135, 1.081243, -0.483632, -0.132709, 0.637492, 0.261677, 0.007184, -0.265897, -0.027419, 0.139737, 0.128539, -0.008033, -0.190115, 0.133558, -0.021053, 149.62, 4.0, 0.0]]  # Time, V1-V28, Amount, Log_Amount, Hour (adjust if needed)
+    # Test inference (32 features: Time, V1-V28, Amount, Log_Amount, Hour – sample normal from dataset)
+    test_row = [[0.0, -1.359807, -0.072781, 2.536347, 1.378155, -0.338321, 1.119593, 0.115648, -0.531419, 0.107326, -0.109135, 1.081243, -0.483632, -0.132709, 0.637492, 0.261677, 0.007184, -0.265897, -0.027419, 0.139737, 0.128539, -0.008033, -0.190115, 0.133558, -0.021053, 149.62, 5.0, 0.0]]  # 28 V's + 4 others = 32
     result = predictor.predict(test_row)
     print(f"Sample Fraud Probability: {result}")
     
@@ -48,7 +47,6 @@ def deploy_to_sagemaker(bucket_name, role_arn):
     predictor.delete_model()
     predictor.delete_endpoint()
     print("Endpoint deleted to avoid costs.")
-
 
 if __name__ == "__main__":
     bucket = 'fraud-detection-bradford'  # Thay bằng bucket thật
@@ -58,12 +56,3 @@ if __name__ == "__main__":
     s3.upload_file('train.csv', bucket, 'fraud/train.csv')
     s3.upload_file('test.csv', bucket, 'fraud/test.csv')
     predictor = deploy_to_sagemaker(bucket, role)
-    # Test sample (thêm nếu cần)
-    test_row = [[0.0, -1.359807, -0.072781, 2.536347, 1.378155, -0.338321, 1.119593, 0.115648, -0.531419, 0.107326, 
-                 -0.109135, 1.081243, -0.483632, -0.132709, 0.637492, 0.261677, 0.007184, -0.265897, -0.027419, 0.139737, 
-                 0.128539, -0.008033, -0.190115, 0.133558, -0.021053, 149.62, 5.0, 0.0]]  # Scaled sample (adjust for your features)
-    result = predictor.predict(test_row)
-    print(f"Sample Fraud Probability: {result}")
-    # Cleanup
-    predictor.delete_endpoint(delete_endpoint_config=True)
-    print("Cleanup complete - no costs.")
