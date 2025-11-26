@@ -2,11 +2,14 @@ import sagemaker
 from sagemaker.xgboost import XGBoost
 from sagemaker.inputs import TrainingInput
 import boto3
+import pandas as pd  # Fixed: Import pd for load df_clean in test
+import numpy as np
+from sklearn.preprocessing import StandardScaler
 
 def deploy_to_sagemaker(bucket_name, role_arn):
     """Submit training job và deploy endpoint."""
     # Explicit region setup
-    boto_session = boto3.Session(region_name='us-east-1')
+    boto_session = boto3.Session(region_name='eu-west-2')
     session = sagemaker.Session(boto_session=boto_session, default_bucket=bucket_name)
     
     role = role_arn
@@ -19,6 +22,7 @@ def deploy_to_sagemaker(bucket_name, role_arn):
     # Training Job
     xgboost = XGBoost(
         entry_point='train_xgb.py',
+        source_dir='sagemaker_code',  # Use separate directory to avoid requirements.txt conflicts
         role=role,
         framework_version='1.7-1',  # Compatible with latest SDK
         py_version='py3',
@@ -35,12 +39,34 @@ def deploy_to_sagemaker(bucket_name, role_arn):
     xgboost.fit({'train': train_input, 'validation': validation_input})
     print("Training job completed.")
     
-    # Deploy Endpoint
-    predictor = xgboost.deploy(initial_instance_count=1, instance_type='ml.m5.large')
+    # Create model with inference script
+    from sagemaker.xgboost.model import XGBoostModel
+    model = XGBoostModel(
+        model_data=xgboost.model_data,
+        role=role,
+        entry_point='inference.py',
+        source_dir='sagemaker_code',
+        framework_version='1.7-1',
+        py_version='py3',
+        sagemaker_session=session
+    )
     
-    # Test inference (32 features: Time, V1-V28, Amount, Log_Amount, Hour – sample normal from dataset)
-    test_row = [[0.0, -1.359807, -0.072781, 2.536347, 1.378155, -0.338321, 1.119593, 0.115648, -0.531419, 0.107326, -0.109135, 1.081243, -0.483632, -0.132709, 0.637492, 0.261677, 0.007184, -0.265897, -0.027419, 0.139737, 0.128539, -0.008033, -0.190115, 0.133558, -0.021053, 149.62, 5.0, 0.0]]  # 28 V's + 4 others = 32
-    result = predictor.predict(test_row)
+    # Deploy Endpoint
+    predictor = model.deploy(
+        initial_instance_count=1, 
+        instance_type='ml.m5.large'
+    )
+    
+    # Test inference (32 features: Time, V1-V28, Amount, Log_Amount, Hour)
+    # Use a sample row from train.csv to ensure correct format
+    train_df = pd.read_csv('train.csv')
+    X_test = train_df.drop('Class', axis=1).iloc[0:1].values  # Get first row as numpy array
+    print(f"Test row shape: {X_test.shape}, Expected: (1, 32)")
+    print(f"Number of features: {X_test.shape[1]}")
+    # Convert to CSV format (comma-separated values, no header)
+    csv_data = ','.join(map(str, X_test[0]))
+    # Endpoint will handle scaling internally via inference.py
+    result = predictor.predict(csv_data, initial_args={'ContentType': 'text/csv'})
     print(f"Sample Fraud Probability: {result}")
     
     # Cleanup to avoid costs
@@ -49,10 +75,10 @@ def deploy_to_sagemaker(bucket_name, role_arn):
     print("Endpoint deleted to avoid costs.")
 
 if __name__ == "__main__":
-    bucket = 'fraud-detection-bradford'  # Thay bằng bucket thật
+    bucket = 'fraud-detection-bradford-eu-west-2'  # Thay bằng bucket thật
     role = 'arn:aws:iam::536270449354:role/SageMakerFraudRole'  # Thay bằng role ARN
     # Upload CSV nếu chưa
-    s3 = boto3.client('s3', region_name='us-east-1')
+    s3 = boto3.client('s3', region_name='eu-west-2')
     s3.upload_file('train.csv', bucket, 'fraud/train.csv')
     s3.upload_file('test.csv', bucket, 'fraud/test.csv')
-    predictor = deploy_to_sagemaker(bucket, role)
+    deploy_to_sagemaker(bucket, role)
