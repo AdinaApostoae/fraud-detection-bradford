@@ -6,8 +6,16 @@ import pandas as pd  # Fixed: Import pd for load df_clean in test
 import numpy as np
 from sklearn.preprocessing import StandardScaler
 
-def deploy_to_sagemaker(bucket_name, role_arn):
-    """Submit training job và deploy endpoint."""
+def deploy_to_sagemaker(bucket_name, role_arn, cleanup=True):
+    """
+    Submit training job và deploy endpoint.
+    
+    Args:
+        bucket_name: S3 bucket name
+        role_arn: SageMaker execution role ARN
+        cleanup: If True, delete endpoint and model after testing to avoid costs.
+                 If False, keep endpoint running (useful for production/testing).
+    """
     # Explicit region setup
     boto_session = boto3.Session(region_name='eu-west-2')
     session = sagemaker.Session(boto_session=boto_session, default_bucket=bucket_name)
@@ -69,10 +77,20 @@ def deploy_to_sagemaker(bucket_name, role_arn):
     result = predictor.predict(csv_data, initial_args={'ContentType': 'text/csv'})
     print(f"Sample Fraud Probability: {result}")
     
-    # Cleanup to avoid costs
-    predictor.delete_model()
-    predictor.delete_endpoint()
-    print("Endpoint deleted to avoid costs.")
+    # Cleanup to avoid costs (optional)
+    if cleanup:
+        predictor.delete_model()
+        predictor.delete_endpoint()
+        print("Endpoint deleted to avoid costs.")
+    else:
+        print(f"\n✓ Endpoint is still running!")
+        print(f"  Endpoint name: {predictor.endpoint_name}")
+        print(f"  You can use it for predictions now.")
+        print(f"  ⚠️  Remember to delete it manually to avoid costs:")
+        print(f"     predictor.delete_endpoint()")
+        print(f"     predictor.delete_model()")
+    
+    return predictor
 
 if __name__ == "__main__":
     bucket = 'fraud-detection-bradford-eu-west-2'  # Thay bằng bucket thật
@@ -81,4 +99,7 @@ if __name__ == "__main__":
     s3 = boto3.client('s3', region_name='eu-west-2')
     s3.upload_file('train.csv', bucket, 'fraud/train.csv')
     s3.upload_file('test.csv', bucket, 'fraud/test.csv')
-    deploy_to_sagemaker(bucket, role)
+    
+    # Set cleanup=False to keep endpoint running for production/testing
+    # Set cleanup=True to delete endpoint after testing (saves costs)
+    predictor = deploy_to_sagemaker(bucket, role, cleanup=True)
