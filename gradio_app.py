@@ -12,10 +12,13 @@ import boto3
 import gradio as gr
 import pandas as pd
 import sagemaker
+import matplotlib.pyplot as plt
+import seaborn as sns
 from sagemaker.predictor import Predictor
 from sagemaker.serializers import CSVSerializer
 from sagemaker.deserializers import JSONDeserializer
 from sklearn.metrics import accuracy_score, confusion_matrix, classification_report
+from xgboost import XGBClassifier
 
 # Global constants
 FEATURE_NAMES = [
@@ -221,90 +224,280 @@ def batch_test(endpoint, region, threshold):
     return summary_md, cm_df, report_df, results.head(20), temp_file.name
 
 
-def build_interface():
-    with gr.Blocks(title="Fraud Detection Model Tester") as demo:
-        gr.Markdown("# 🔍 Fraud Detection Model Tester (Gradio)")
-        gr.Markdown("Interact with your SageMaker endpoint for fraud detection.")
+def _load_dataset(choice: str):
+    file_map = {
+        "Cleaned Dataset (creditcard_clean.csv)": "creditcard_clean.csv",
+        "Original Dataset (creditcard.csv)": "creditcard.csv",
+        "Training CSV (train.csv)": "train.csv",
+        "Test CSV (test.csv)": "test.csv",
+    }
+    file_path = file_map.get(choice)
+    if not file_path or not os.path.exists(file_path):
+        raise gr.Error(f"{file_path} not found in the current directory.")
+    df = pd.read_csv(file_path)
+    return df, file_path
 
-        with gr.Row():
-            endpoint_input = gr.Textbox(
-                label="SageMaker Endpoint Name",
-                value="sagemaker-xgboost-2025-11-26-23-00-30-000",
-                placeholder="Enter your endpoint name",
-            )
-            region_input = gr.Dropdown(
-                choices=REGIONS,
-                value=REGIONS[0],
-                label="AWS Region",
-            )
-            threshold_input = gr.Slider(
-                minimum=0.0,
-                maximum=1.0,
-                value=0.5,
-                step=0.0001,
-                label="Prediction Threshold",
-                info="Adjust to tune fraud sensitivity",
-            )
+
+def advanced_data_analysis(dataset_choice):
+    df, file_path = _load_dataset(dataset_choice)
+    numeric_cols = df.select_dtypes(include=["number"]).columns
+
+    summary_md = (
+        f"### 🧠 Comprehensive Analysis ({dataset_choice})\n"
+        f"- File: `{file_path}`\n"
+        f"- Rows: `{len(df):,}` | Columns: `{len(df.columns)}`\n"
+        f"- Numeric columns analyzed: `{len(numeric_cols)}`\n"
+    )
+
+    insights = []
+    if "Class" in df.columns:
+        fraud_ratio = df["Class"].mean()
+        summary_md += f"- Fraud ratio: `{fraud_ratio:.4%}`\n"
+        if fraud_ratio < 0.01:
+            insights.append("Dataset is highly imbalanced; anomaly detection thresholds must be tuned carefully.")
+        else:
+            insights.append("Fraud ratio is relatively higher than typical credit-card datasets.")
+
+    if "Amount" in df.columns:
+        summary_md += f"- Median Amount: `{df['Amount'].median():.2f}` | 99th percentile: `{df['Amount'].quantile(0.99):.2f}`\n"
+        insights.append("Transaction amounts are heavy-tailed; log-scaling helps stabilize training.")
+
+    head_df = df.head(10)
+
+    # Visualization block
+    class_fig = amount_fig = hour_fig = corr_fig = None
+
+    if "Class" in df.columns:
+        fig, ax = plt.subplots(figsize=(4, 3))
+        df["Class"].value_counts().sort_index().plot.bar(ax=ax, color=["#4CAF50", "#F44336"])
+        ax.set_title("Class Distribution")
+        ax.set_xlabel("Class")
+        ax.set_ylabel("Count")
+        ax.grid(axis="y", linestyle="--", alpha=0.4)
+        class_fig = fig
+
+    if "Amount" in df.columns:
+        fig, ax = plt.subplots(figsize=(5, 3))
+        sns.histplot(df["Amount"], bins=60, ax=ax, color="#1E88E5")
+        ax.set_title("Amount Distribution (log scale on Y)")
+        ax.set_xlabel("Amount")
+        ax.set_ylabel("Frequency")
+        ax.set_yscale("log")
+        amount_fig = fig
+
+    if "Hour" in df.columns:
+        fig, ax = plt.subplots(figsize=(5, 3))
+        sns.boxplot(x="Hour", y="Amount", data=df.sample(min(len(df), 5000), random_state=42), ax=ax)
+        ax.set_title("Transaction Amount by Hour")
+        ax.set_xlabel("Hour of Day")
+        ax.set_ylabel("Amount")
+        hour_fig = fig
+
+    if len(numeric_cols) >= 6:
+        corr_cols = list(numeric_cols[:6])
+        corr = df[corr_cols].corr()
+        fig, ax = plt.subplots(figsize=(5, 4))
+        sns.heatmap(corr, annot=True, cmap="coolwarm", ax=ax, fmt=".2f")
+        ax.set_title("Correlation Snapshot")
+        corr_fig = fig
+        insights.append("Correlations reveal hidden relationships; highly correlated dimensions may signal engineered latent features.")
+
+    insight_md = "### 📝 Analyst Notes\n"
+    if insights:
+        for item in insights:
+            insight_md += f"- {item}\n"
+    else:
+        insight_md += "- Dataset characteristics are within expected ranges."
+
+    return summary_md, head_df, class_fig, amount_fig, hour_fig, corr_fig, insight_md
+
+
+def feature_importance_analysis(sample_size):
+    file_path = "train.csv"
+    if not os.path.exists(file_path):
+        raise gr.Error("train.csv not found in the current directory.")
+    train_df = pd.read_csv(file_path)
+    if "Class" not in train_df.columns:
+        raise gr.Error("train.csv must contain 'Class' column.")
+
+    usable_df = train_df[FEATURE_NAMES + ["Class"]]
+    if sample_size and sample_size < len(usable_df):
+        usable_df = usable_df.sample(sample_size, random_state=42)
+
+    X = usable_df[FEATURE_NAMES]
+    y = usable_df["Class"]
+    model = XGBClassifier(
+        n_estimators=120,
+        learning_rate=0.1,
+        max_depth=6,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        objective="binary:logistic",
+        random_state=42,
+    )
+    model.fit(X, y)
+
+    importances = pd.Series(model.feature_importances_, index=FEATURE_NAMES)
+    top_features = importances.sort_values(ascending=False).head(10)
+
+    fig, ax = plt.subplots(figsize=(5, 3))
+    top_features.sort_values().plot.barh(ax=ax, color="#FF9800")
+    ax.set_title("Top Feature Importances (XGBoost)")
+    ax.set_xlabel("Importance")
+    fig.tight_layout()
+
+    notes = "### 🔍 Feature Importance Insights\n"
+    for feat, value in top_features.items():
+        notes += f"- `{feat}` importance: `{value:.4f}`\n"
+    notes += "\nHigher scores indicate stronger influence on the fraud probability."
+
+    return fig, notes
+
+def build_interface():
+    with gr.Blocks(title="Fraud Intelligence Workspace") as demo:
+        gr.Markdown("# ♟️ Fraud Intelligence Workspace")
+        gr.Markdown(
+            "A combined data-analytics and model-testing surface for the SageMaker endpoint."
+        )
 
         with gr.Tabs():
-            with gr.Tab("📝 Manual Input"):
-                gr.Markdown("Enter feature values manually and compare with actual label.")
-                manual_inputs = []
+            # ------------------ DATA ANALYTICS HUB ------------------ #
+            with gr.Tab("📈 Data Analytics"):
+                gr.Markdown("### Dataset Explorer & Insights")
+                dataset_choice = gr.Dropdown(
+                    choices=[
+                        "Cleaned Dataset (creditcard_clean.csv)",
+                        "Original Dataset (creditcard.csv)",
+                        "Training CSV (train.csv)",
+                        "Test CSV (test.csv)",
+                    ],
+                    value="Cleaned Dataset (creditcard_clean.csv)",
+                    label="Dataset",
+                )
+                analyze_button = gr.Button("🧠 Run Exploratory Analysis", variant="primary")
+                analysis_summary = gr.Markdown()
+                analysis_head = gr.Dataframe(interactive=False)
+                analysis_class_plot = gr.Plot(label="Class Distribution")
+                analysis_amount_plot = gr.Plot(label="Amount Distribution")
+                analysis_hour_plot = gr.Plot(label="Amount by Hour")
+                analysis_corr_plot = gr.Plot(label="Correlation Snapshot")
+                analysis_notes = gr.Markdown()
+
+                analyze_button.click(
+                    fn=advanced_data_analysis,
+                    inputs=[dataset_choice],
+                    outputs=[
+                        analysis_summary,
+                        analysis_head,
+                        analysis_class_plot,
+                        analysis_amount_plot,
+                        analysis_hour_plot,
+                        analysis_corr_plot,
+                        analysis_notes,
+                    ],
+                )
+
+                gr.Markdown("### Feature Importance Laboratory")
+                sample_slider = gr.Slider(
+                    minimum=2000,
+                    maximum=50000,
+                    step=1000,
+                    value=10000,
+                    label="Sample Size for Training Importance Model",
+                    info="Random sample from train.csv to keep computation manageable.",
+                )
+                importance_button = gr.Button("🔥 Compute Feature Importance", variant="secondary")
+                importance_plot = gr.Plot()
+                importance_notes = gr.Markdown()
+
+                importance_button.click(
+                    fn=feature_importance_analysis,
+                    inputs=[sample_slider],
+                    outputs=[importance_plot, importance_notes],
+                )
+
+            # ------------------ MODEL TESTER ------------------ #
+            with gr.Tab("🧪 Model Tester"):
+                gr.Markdown("### Endpoint Configuration")
                 with gr.Row():
-                    with gr.Column():
-                        manual_inputs.append(gr.Number(label="Time", value=0.0))
-                        for i in range(1, 15):
-                            manual_inputs.append(gr.Number(label=f"V{i}", value=0.0))
-                        manual_inputs.append(gr.Number(label="Amount", value=0.0))
-                    with gr.Column():
-                        for i in range(15, 29):
-                            manual_inputs.append(gr.Number(label=f"V{i}", value=0.0))
-                        manual_inputs.append(gr.Number(label="Log_Amount", value=0.0))
-                        manual_inputs.append(gr.Number(label="Hour", value=0.0))
+                    endpoint_input = gr.Textbox(
+                        label="SageMaker Endpoint Name",
+                        value="sagemaker-xgboost-2025-11-26-23-00-30-000",
+                        placeholder="Enter your endpoint name",
+                    )
+                    region_input = gr.Dropdown(
+                        choices=REGIONS,
+                        value=REGIONS[0],
+                        label="AWS Region",
+                    )
+                    threshold_input = gr.Slider(
+                        minimum=0.0,
+                        maximum=1.0,
+                        value=0.5,
+                        step=0.0001,
+                        label="Prediction Threshold",
+                        info="Adjust to tune fraud sensitivity",
+                    )
 
-                actual_label = gr.Radio(
-                    choices=["Unknown", "Normal (0)", "Fraud (1)"],
-                    label="Actual Class (optional)",
-                    value="Unknown",
-                )
-                manual_button = gr.Button("🔮 Predict", variant="primary")
-                manual_summary = gr.Markdown()
-                manual_table = gr.Dataframe(headers=["Metric", "Value"], interactive=False)
+                with gr.Tabs():
+                    with gr.Tab("📝 Manual Input"):
+                        gr.Markdown("Enter feature values manually and compare with actual label.")
+                        manual_inputs = []
+                        with gr.Row():
+                            with gr.Column():
+                                manual_inputs.append(gr.Number(label="Time", value=0.0))
+                                for i in range(1, 15):
+                                    manual_inputs.append(gr.Number(label=f"V{i}", value=0.0))
+                                manual_inputs.append(gr.Number(label="Amount", value=0.0))
+                            with gr.Column():
+                                for i in range(15, 29):
+                                    manual_inputs.append(gr.Number(label=f"V{i}", value=0.0))
+                                manual_inputs.append(gr.Number(label="Log_Amount", value=0.0))
+                                manual_inputs.append(gr.Number(label="Hour", value=0.0))
 
-                manual_button.click(
-                    fn=manual_predict,
-                    inputs=[endpoint_input, region_input, threshold_input, actual_label, *manual_inputs],
-                    outputs=[manual_summary, manual_table],
-                )
+                        actual_label = gr.Radio(
+                            choices=["Unknown", "Normal (0)", "Fraud (1)"],
+                            label="Actual Class (optional)",
+                            value="Unknown",
+                        )
+                        manual_button = gr.Button("🔮 Predict", variant="primary")
+                        manual_summary = gr.Markdown()
+                        manual_table = gr.Dataframe(headers=["Metric", "Value"], interactive=False)
 
-            with gr.Tab("📁 Upload CSV"):
-                gr.Markdown("Upload a CSV file containing the 32 features. Optional `Class` column for evaluation.")
-                csv_file = gr.File(label="CSV File", file_types=[".csv"])
-                csv_button = gr.Button("🔮 Predict All", variant="primary")
-                csv_results = gr.Dataframe(interactive=False)
-                csv_metrics = gr.Markdown()
-                csv_download = gr.File(label="Download Results CSV")
+                        manual_button.click(
+                            fn=manual_predict,
+                            inputs=[endpoint_input, region_input, threshold_input, actual_label, *manual_inputs],
+                            outputs=[manual_summary, manual_table],
+                        )
 
-                csv_button.click(
-                    fn=predict_csv,
-                    inputs=[endpoint_input, region_input, threshold_input, csv_file],
-                    outputs=[csv_results, csv_metrics, csv_download],
-                )
+                    with gr.Tab("📁 Upload CSV"):
+                        gr.Markdown("Upload a CSV file containing the 32 features. Optional `Class` column for evaluation.")
+                        csv_file = gr.File(label="CSV File", file_types=[".csv"])
+                        csv_button = gr.Button("🔮 Predict All", variant="primary")
+                        csv_results = gr.Dataframe(interactive=False)
+                        csv_metrics = gr.Markdown()
+                        csv_download = gr.File(label="Download Results CSV")
 
-            with gr.Tab("📊 Batch Test (test.csv)"):
-                gr.Markdown("Run batch evaluation using the local `test.csv` file.")
-                batch_button = gr.Button("🔮 Run Batch Test", variant="primary")
-                batch_summary = gr.Markdown()
-                batch_cm = gr.Dataframe(label="Confusion Matrix", interactive=False)
-                batch_report = gr.Dataframe(label="Classification Report", interactive=False)
-                batch_preview = gr.Dataframe(label="Sample Results", interactive=False)
-                batch_download = gr.File(label="Download Full Results CSV")
+                        csv_button.click(
+                            fn=predict_csv,
+                            inputs=[endpoint_input, region_input, threshold_input, csv_file],
+                            outputs=[csv_results, csv_metrics, csv_download],
+                        )
 
-                batch_button.click(
-                    fn=batch_test,
-                    inputs=[endpoint_input, region_input, threshold_input],
-                    outputs=[batch_summary, batch_cm, batch_report, batch_preview, batch_download],
-                )
+                    with gr.Tab("📊 Batch Test (test.csv)"):
+                        gr.Markdown("Run batch evaluation using the local `test.csv` file.")
+                        batch_button = gr.Button("🔮 Run Batch Test", variant="primary")
+                        batch_summary = gr.Markdown()
+                        batch_cm = gr.Dataframe(label="Confusion Matrix", interactive=False)
+                        batch_report = gr.Dataframe(label="Classification Report", interactive=False)
+                        batch_preview = gr.Dataframe(label="Sample Results", interactive=False)
+                        batch_download = gr.File(label="Download Full Results CSV")
+
+                        batch_button.click(
+                            fn=batch_test,
+                            inputs=[endpoint_input, region_input, threshold_input],
+                            outputs=[batch_summary, batch_cm, batch_report, batch_preview, batch_download],
+                        )
 
         gr.Markdown("---")
         gr.Markdown("💡 Ensure the endpoint is active and reachable from this environment.")
