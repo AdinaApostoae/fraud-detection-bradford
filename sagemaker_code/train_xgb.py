@@ -30,8 +30,26 @@ if __name__ == '__main__':
     scaler = StandardScaler()
     X_train_scaled = scaler.fit_transform(X_train)
 
-    # Train
-    model = XGBClassifier(n_estimators=args.num_round, objective='binary:logistic')
+    # Train with class weights to handle imbalance
+    # Calculate class weights (inverse frequency)
+    from collections import Counter
+    class_counts = Counter(y_train)
+    total = len(y_train)
+    weight_for_0 = total / (2.0 * class_counts[0])
+    weight_for_1 = total / (2.0 * class_counts[1])
+    class_weights = {0: weight_for_0, 1: weight_for_1}
+    
+    print(f"Class weights: {class_weights}")
+    
+    model = XGBClassifier(
+        n_estimators=args.num_round, 
+        objective='binary:logistic',
+        scale_pos_weight=class_weights[1] / class_weights[0],  # Weight for positive class
+        max_depth=6,  # Deeper trees for better pattern learning
+        learning_rate=0.1,  # Lower learning rate for better convergence
+        subsample=0.8,  # Prevent overfitting
+        colsample_bytree=0.8  # Feature sampling
+    )
     model.fit(X_train_scaled, y_train)
 
     # Validation if available

@@ -102,4 +102,4 @@ if __name__ == "__main__":
     
     # Set cleanup=False to keep endpoint running for production/testing
     # Set cleanup=True to delete endpoint after testing (saves costs)
-    predictor = deploy_to_sagemaker(bucket, role, cleanup=True)
+    predictor = deploy_to_sagemaker(bucket, role, cleanup=False)

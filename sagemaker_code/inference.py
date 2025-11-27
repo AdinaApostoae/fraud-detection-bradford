@@ -47,15 +47,32 @@ def predict_fn(input_data, model_dict):
     """Predict with scaling."""
     scaler = model_dict['scaler']
     model = model_dict['model']
+    
+    # Ensure input is 2D array
+    if len(input_data.shape) == 1:
+        input_data = input_data.reshape(1, -1)
+    
+    # Scale the input data (same scaler used in training)
     X_scaled = scaler.transform(input_data)
+    
     # Convert to DMatrix for XGBoost Booster
     dmatrix = xgb.DMatrix(X_scaled)
+    
+    # Predict: returns probability of class 1 (fraud) for binary:logistic
+    # Value range: 0.0 to 1.0
+    # < 0.5 = Normal (0), >= 0.5 = Fraud (1)
     probs = model.predict(dmatrix)
+    
     return probs
 
 def output_fn(prediction, content_type):
     """Output prediction."""
+    # prediction is numpy array from predict_fn
+    if isinstance(prediction, np.ndarray):
+        prediction = prediction.tolist()
+    
     if content_type == 'application/json':
-        return json.dumps({'probabilities': prediction.tolist()})
+        return json.dumps({'probabilities': prediction})
     else:
-        return str(prediction)
+        # Return as JSON string for easier parsing
+        return json.dumps({'probabilities': prediction})
